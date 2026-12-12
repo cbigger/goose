@@ -871,6 +871,10 @@ pub struct MessageMetadata {
     /// without matching user-visible text. Never sent to providers.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub steer: bool,
+    /// Whether the agent produced this message on its own, outside any prompt
+    /// goose sent, such as a report on background work that finished later.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent_initiated: bool,
     /// Whether this message is a per-turn context event appended by the agent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub turn_context: bool,
@@ -901,6 +905,7 @@ impl Default for MessageMetadata {
             inference: None,
             output_token_limit_reached: false,
             steer: false,
+            agent_initiated: false,
             turn_context: false,
             compaction_summary: false,
             hide_response: false,
@@ -990,6 +995,11 @@ impl MessageMetadata {
 
     pub fn with_steer(mut self) -> Self {
         self.steer = true;
+        self
+    }
+
+    pub fn with_agent_initiated(mut self) -> Self {
+        self.agent_initiated = true;
         self
     }
 
@@ -1413,6 +1423,11 @@ impl Message {
 
     pub fn with_steer(mut self) -> Self {
         self.metadata.steer = true;
+        self
+    }
+
+    pub fn with_agent_initiated(mut self) -> Self {
+        self.metadata.agent_initiated = true;
         self
     }
 
