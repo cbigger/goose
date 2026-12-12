@@ -1660,6 +1660,7 @@ fn attachment() -> crate::agents::Attachment {
             None,
         ),
         session_names: None,
+        late_turns: None,
     }
 }
 

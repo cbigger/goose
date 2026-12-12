@@ -7,6 +7,7 @@ pub mod extension_manager;
 pub mod extension_runtime;
 pub(crate) mod gen_ai_telemetry;
 mod large_response_handler;
+mod late_turns;
 pub mod moim;
 pub mod platform_extensions;
 #[cfg(feature = "scheduler")]

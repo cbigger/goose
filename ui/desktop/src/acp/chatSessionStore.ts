@@ -278,6 +278,20 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     return notify(sessionId, entry);
   };
 
+  // The agent can ask for permission after its prompt has finished. Once nothing is left
+  // to answer, the chat goes back to idle instead of waiting for input forever.
+  const settleIdleUserInputWait = (entry: StoreEntry): boolean => {
+    if (
+      entry.activePromptAttemptId ||
+      entry.chatState !== ChatState.WaitingForUserInput ||
+      entry.pendingUserInputRequestIds.size > 0
+    ) {
+      return false;
+    }
+    entry.chatState = ChatState.Idle;
+    return true;
+  };
+
   const resolveUserInputRequest: AcpChatSessionActions['resolveUserInputRequest'] = (
     sessionId,
     userInputRequestId
@@ -295,6 +309,10 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
       entry.pendingUserInputRequestIds.size === 0
     ) {
       entry.chatState = ChatState.Streaming;
+      return notify(sessionId, entry);
+    }
+
+    if (settleIdleUserInputWait(entry)) {
       return notify(sessionId, entry);
     }
 
@@ -513,6 +531,7 @@ function createAcpChatSessionStoreInternal(): AcpChatSessionStoreInternal {
     const changes = entry.adapter.cancelPermissionRequest(toolCallId, generation);
     applyChatStateChanges(entry, changes);
     entry.pendingUserInputRequestIds.delete(acpPermissionUserInputRequestId(toolCallId));
+    settleIdleUserInputWait(entry);
     return notify(sessionId, entry);
   };
 

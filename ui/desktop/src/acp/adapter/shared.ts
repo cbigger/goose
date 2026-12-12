@@ -42,6 +42,7 @@ export interface GooseMessageMeta {
   outputTokenLimitKind?: OutputTokenLimitKind;
   operationLogs?: string[];
   steer?: boolean;
+  agentInitiated?: boolean;
   inference?: InferenceMetadata;
 }
 
@@ -96,6 +97,7 @@ export function getGooseMessageMeta(update: { _meta?: unknown }): GooseMessageMe
     outputTokenLimitKind: OUTPUT_TOKEN_LIMIT_KINDS.find((kind) => kind === goose.outputTokenLimitKind),
     operationLogs,
     steer: goose.steer === true ? true : undefined,
+    agentInitiated: goose.agentInitiated === true ? true : undefined,
     inference: getInferenceMeta(goose.inference),
   };
 }
@@ -121,6 +123,13 @@ function getInferenceMeta(inference: unknown): InferenceMetadata | undefined {
 export function applyInferenceMeta(message: Message, gooseMeta: GooseMessageMeta): void {
   if (message.role === 'assistant' && gooseMeta.inference) {
     message.metadata.inference = gooseMeta.inference;
+  }
+}
+
+/** Marks output the agent produced on its own, outside any prompt. */
+export function applyAgentInitiatedMeta(message: Message, gooseMeta: GooseMessageMeta): void {
+  if (gooseMeta.agentInitiated) {
+    message.metadata.agentInitiated = true;
   }
 }
 

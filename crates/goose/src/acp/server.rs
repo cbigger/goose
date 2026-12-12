@@ -329,6 +329,8 @@ pub struct AcpConnection {
         std::sync::OnceLock<mpsc::UnboundedSender<crate::session::SessionNameUpdate>>,
     thinking_effort_update_tx: mpsc::UnboundedSender<String>,
     thinking_effort_update_rx: Mutex<Option<mpsc::UnboundedReceiver<String>>>,
+    late_turn_tx: mpsc::UnboundedSender<(String, Message)>,
+    late_turn_rx: Mutex<Option<mpsc::UnboundedReceiver<(String, Message)>>>,
     config_dir: std::path::PathBuf,
     provider_inventory: ProviderInventoryService,
     additional_source_roots: Vec<SourceRoot>,
@@ -888,6 +890,7 @@ impl AcpConnection {
                 Attachment {
                     client: client_context(&self.services.goose_platform, None),
                     session_names: None,
+                    late_turns: None,
                 },
                 run_id,
                 CancellationToken::new(),
@@ -1013,6 +1016,7 @@ impl AcpConnection {
         let provider_inventory =
             ProviderInventoryService::new(services.session_manager.storage().clone());
         let (thinking_effort_update_tx, thinking_effort_update_rx) = mpsc::unbounded_channel();
+        let (late_turn_tx, late_turn_rx) = mpsc::unbounded_channel();
 
         Ok(Self {
             live_voice: options.live_voice,
@@ -1030,6 +1034,8 @@ impl AcpConnection {
             session_name_update_tx: std::sync::OnceLock::new(),
             thinking_effort_update_tx,
             thinking_effort_update_rx: Mutex::new(Some(thinking_effort_update_rx)),
+            late_turn_tx,
+            late_turn_rx: Mutex::new(Some(late_turn_rx)),
             config_dir: options.config_dir,
             provider_inventory,
             additional_source_roots: options.additional_source_roots,
@@ -1101,6 +1107,7 @@ impl AcpConnection {
         Attachment {
             client,
             session_names,
+            late_turns: Some(self.late_turn_tx.clone()),
         }
     }
 
@@ -1278,6 +1285,52 @@ impl AcpConnection {
                             ?error,
                             "Failed to build thinking-effort config update"
                         );
+                    }
+                }
+            }
+        });
+    }
+
+    /// Shows the client what a session's agent produced outside any turn, the same way
+    /// a turn's output is shown. Late output belongs to no run, so it never touches
+    /// the active-run state and never asks a model for a tool-chain summary.
+    async fn start_late_turn_forwarder(self: &Arc<Self>, cx: &ConnectionTo<Client>) {
+        let Some(mut messages) = self.late_turn_rx.lock().await.take() else {
+            return;
+        };
+        let connection = Arc::downgrade(self);
+        let cx = cx.clone();
+        tokio::spawn(async move {
+            let mut tool_requests: HashMap<String, HashMap<String, ToolRequest>> = HashMap::new();
+            while let Some((session_id, message)) = messages.recv().await {
+                let Some(connection) = connection.upgrade() else {
+                    break;
+                };
+                if !connection.has_session(&session_id) {
+                    continue;
+                }
+                let acp_session_id = SessionId::new(session_id.clone());
+                let target = SessionTarget {
+                    session_id: session_id.clone(),
+                    cancel_token: None,
+                };
+                let requests = tool_requests.entry(session_id).or_default();
+                for content in &message.content {
+                    if let MessageContent::ToolRequest(request) = content {
+                        requests.insert(request.id.clone(), request.clone());
+                    }
+                    if let Err(error) = connection
+                        .handle_message_content(
+                            content,
+                            &message,
+                            &acp_session_id,
+                            &target,
+                            requests,
+                            &cx,
+                        )
+                        .await
+                    {
+                        warn!(session_id = %acp_session_id, %error, "Failed to forward a late agent message");
                     }
                 }
             }
@@ -3812,6 +3865,193 @@ print(\"hello, world\")
         assert_eq!(error.code, agent_client_protocol::ErrorCode::InternalError);
     }
 
+    struct LateTurnProvider {
+        events: std::sync::Mutex<
+            Option<mpsc::UnboundedReceiver<crate::providers::base::AgentInitiatedEvent>>,
+        >,
+    }
+
+    impl std::fmt::Debug for LateTurnProvider {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("LateTurnProvider").finish()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for LateTurnProvider {
+        fn get_name(&self) -> &str {
+            "test-late"
+        }
+
+        async fn stream(
+            &self,
+            _model_config: &oi_kit_providers::model::ModelConfig,
+            _system: &str,
+            _messages: &[Message],
+            _tools: &[rmcp::model::Tool],
+        ) -> Result<crate::providers::base::MessageStream, ProviderError> {
+            Ok(Box::pin(futures::stream::empty()))
+        }
+
+        fn take_agent_initiated_events(
+            &self,
+        ) -> Option<mpsc::UnboundedReceiver<crate::providers::base::AgentInitiatedEvent>> {
+            self.events.lock().unwrap().take()
+        }
+    }
+
+    #[tokio::test]
+    async fn late_turn_reaches_the_attached_client_without_an_active_run() {
+        use crate::providers::base::AgentInitiatedEvent;
+
+        let root = tempfile::tempdir().unwrap();
+        let services = StateMachineServices::with_config(acp_services_config(
+            Arc::new(SessionManager::new(root.path().to_path_buf())),
+            root.path().to_path_buf(),
+            true,
+            GoosePlatform::GooseCli,
+        ));
+        let live_voice = Arc::new(LiveVoiceService::from_config(services.runtime.runs.clone()));
+        let provider_factory: AcpProviderFactory = Arc::new(|_provider_name| {
+            Box::pin(async { Err(anyhow::anyhow!("unused provider factory")) })
+        });
+        let server = Arc::new(
+            AcpConnection::new(AcpConnectionOptions {
+                provider_factory,
+                builtin_selection: AcpBuiltinSelection::default(),
+                config_dir: root.path().to_path_buf(),
+                services,
+                additional_source_roots: Vec::new(),
+                session_cwd: None,
+                live_voice,
+            })
+            .await
+            .unwrap(),
+        );
+        let session = server
+            .services
+            .session_manager
+            .create_session(
+                root.path().to_path_buf(),
+                "Late turn test".to_string(),
+                SessionType::Acp,
+                GooseMode::Auto,
+            )
+            .await
+            .unwrap();
+        let (late_events, late_receiver) = mpsc::unbounded_channel();
+        server
+            .services
+            .update_provider(
+                Arc::new(LateTurnProvider {
+                    events: std::sync::Mutex::new(Some(late_receiver)),
+                }),
+                oi_kit_providers::model::ModelConfig::new("late-model"),
+                &session.id,
+            )
+            .await
+            .unwrap();
+        server.register_acp_session(session.id.clone()).await;
+
+        let (client_read, server_write) = tokio::io::duplex(64 * 1024);
+        let (server_read, client_write) = tokio::io::duplex(64 * 1024);
+        let (notification_tx, mut notification_rx) =
+            mpsc::unbounded_channel::<SessionNotification>();
+        let client = tokio::spawn(async move {
+            Client
+                .builder()
+                .on_receive_notification(
+                    async move |notification: SessionNotification, _cx| {
+                        let _ = notification_tx.send(notification);
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_notification!(),
+                )
+                .connect_to(ByteStreams::new(
+                    client_write.compat_write(),
+                    client_read.compat(),
+                ))
+                .await
+        });
+
+        let session_id = SessionId::new(session.id.clone());
+        let server_for_connection = server.clone();
+        SacpAgent
+            .builder()
+            .name("late-turn-test")
+            .connect_with(
+                ByteStreams::new(server_write.compat_write(), server_read.compat()),
+                async move |cx: ConnectionTo<Client>| {
+                    server_for_connection.client_cx.set(cx.clone()).unwrap();
+                    server_for_connection.attach_session(&cx, &session.id).await;
+                    server_for_connection.start_late_turn_forwarder(&cx).await;
+
+                    let late = |message: Message| {
+                        AgentInitiatedEvent::Message(message.with_agent_initiated())
+                    };
+                    late_events
+                        .send(late(
+                            Message::assistant()
+                                .with_id("late-1")
+                                .with_text("Build passed."),
+                        ))
+                        .unwrap();
+                    late_events
+                        .send(late(Message::assistant().with_tool_request(
+                            "tool-1",
+                            Ok(rmcp::model::CallToolRequestParams::new("Run tests")),
+                        )))
+                        .unwrap();
+                    late_events.send(AgentInitiatedEvent::RunEnded).unwrap();
+
+                    let mut received = Vec::new();
+                    while received.len() < 2 {
+                        let notification =
+                            tokio::time::timeout(Duration::from_secs(5), notification_rx.recv())
+                                .await
+                                .expect("timed out waiting for the late turn")
+                                .expect("client notification channel closed");
+                        assert_eq!(notification.session_id, session_id);
+                        assert!(
+                            !matches!(notification.update, SessionUpdate::SessionInfoUpdate(_)),
+                            "a late turn must not touch the active run: {:?}",
+                            notification.update
+                        );
+                        received.push(notification.update);
+                    }
+
+                    let goose_meta = |meta: &Option<agent_client_protocol::schema::v1::Meta>| {
+                        meta.as_ref()
+                            .and_then(|meta| meta.get("goose"))
+                            .and_then(|goose| goose.get("agentInitiated"))
+                            .cloned()
+                    };
+                    let SessionUpdate::AgentMessageChunk(chunk) = &received[0] else {
+                        panic!("expected the late text, got {:?}", received[0]);
+                    };
+                    assert_eq!(goose_meta(&chunk.meta), Some(serde_json::json!(true)));
+                    let SessionUpdate::ToolCall(tool_call) = &received[1] else {
+                        panic!("expected the late tool call, got {:?}", received[1]);
+                    };
+                    assert_eq!(goose_meta(&tool_call.meta), Some(serde_json::json!(true)));
+
+                    let quiet =
+                        tokio::time::timeout(Duration::from_millis(200), notification_rx.recv())
+                            .await;
+                    if let Ok(Some(notification)) = quiet {
+                        assert!(
+                            !matches!(notification.update, SessionUpdate::SessionInfoUpdate(_)),
+                            "a late turn must not touch the active run"
+                        );
+                    }
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+        client.abort();
+    }
+
     #[tokio::test]
     async fn asynchronous_provider_effort_update_is_forwarded_to_client() {
         let root = tempfile::tempdir().unwrap();
@@ -3869,6 +4109,7 @@ print(\"hello, world\")
                 Attachment {
                     client: client_context(&GoosePlatform::GooseCli, None),
                     session_names: None,
+                    late_turns: None,
                 },
             )
             .await;

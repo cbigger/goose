@@ -749,7 +749,7 @@ describe('acpChatSessionStore', () => {
     expect(afterPermission?.chatState).toBe(ChatState.Streaming);
   });
 
-  it('does not resume streaming after user input resolves without an active prompt', () => {
+  it('returns to idle after user input resolves without an active prompt', () => {
     const currentSessionId = sessionId('session-1');
 
     acpChatSessionActions.applyPermissionRequest(permissionRequest(currentSessionId, 'tool-1'));
@@ -759,7 +759,35 @@ describe('acpChatSessionStore', () => {
       acpPermissionUserInputRequestId('tool-1')
     );
 
+    expect(snapshot?.chatState).toBe(ChatState.Idle);
+  });
+
+  it('keeps waiting without an active prompt while other user input is pending', () => {
+    const currentSessionId = sessionId('session-1');
+
+    acpChatSessionActions.applyPermissionRequest(permissionRequest(currentSessionId, 'tool-1'));
+    acpChatSessionActions.applyElicitationRequest(elicitationRequest(currentSessionId));
+
+    const snapshot = acpChatSessionActions.resolveUserInputRequest(
+      currentSessionId,
+      acpPermissionUserInputRequestId('tool-1')
+    );
+
     expect(snapshot?.chatState).toBe(ChatState.WaitingForUserInput);
+  });
+
+  it('returns to idle when a permission request is cancelled without an active prompt', () => {
+    const currentSessionId = sessionId('session-1');
+    const request = permissionRequest(currentSessionId, 'tool-1');
+    acpChatSessionActions.applyPermissionRequest(request);
+
+    const snapshot = acpChatSessionActions.cancelPermissionRequest(
+      currentSessionId,
+      'tool-1',
+      request.generation
+    );
+
+    expect(snapshot?.chatState).toBe(ChatState.Idle);
   });
 
   it('applies elicitation requests as waiting action-required messages', () => {

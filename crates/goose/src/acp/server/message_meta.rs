@@ -19,6 +19,8 @@ struct GooseMessageMeta<'a> {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     steer: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
+    agent_initiated: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     output_token_limit_reached: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     fallback_content: bool,
@@ -49,6 +51,7 @@ fn goose_message_meta(
         created: message.created,
         message_id: message.id.as_deref(),
         steer,
+        agent_initiated: message.metadata.agent_initiated,
         output_token_limit_reached: message.metadata.output_token_limit_reached,
         fallback_content: output_token_limit_kind.is_some(),
         output_token_limit_kind,
@@ -173,6 +176,23 @@ mod tests {
     use crate::conversation::message::InferenceMetadata;
     use agent_client_protocol::schema::v1::TextContent;
     use rmcp::model::Role;
+
+    #[test]
+    fn agent_initiated_messages_carry_the_flag() {
+        let message = Message::assistant()
+            .with_text("build finished")
+            .with_agent_initiated();
+        assert_eq!(
+            message_meta(&message)
+                .get("goose")
+                .and_then(|goose| goose.get("agentInitiated")),
+            Some(&serde_json::json!(true))
+        );
+        assert!(message_meta(&Message::assistant().with_text("reply"))
+            .get("goose")
+            .and_then(|goose| goose.get("agentInitiated"))
+            .is_none());
+    }
 
     #[test]
     fn live_transcript_chunks_are_marked() {

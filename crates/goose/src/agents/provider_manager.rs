@@ -13,12 +13,15 @@ use crate::session::Session;
 
 type SessionSlot = Arc<tokio::sync::Mutex<Option<Arc<dyn Provider>>>>;
 type SharedProviders = HashMap<String, (u64, Arc<dyn Provider>)>;
+/// Called with the session id whenever a provider starts serving one session.
+pub type SessionProviderHook = Arc<dyn Fn(&str, &Arc<dyn Provider>) + Send + Sync>;
 
 #[derive(Default)]
 pub struct ProviderManager {
     shared: tokio::sync::Mutex<SharedProviders>,
     sessions: Mutex<HashMap<String, SessionSlot>>,
     disabled_extension_keys: Arc<HashSet<String>>,
+    on_session_provider: Mutex<Option<SessionProviderHook>>,
 }
 
 impl ProviderManager {
@@ -26,6 +29,17 @@ impl ProviderManager {
         Self {
             disabled_extension_keys,
             ..Self::default()
+        }
+    }
+
+    pub(super) fn set_session_provider_hook(&self, hook: SessionProviderHook) {
+        *self.on_session_provider.lock().unwrap() = Some(hook);
+    }
+
+    fn session_provider_started(&self, session_id: &str, provider: &Arc<dyn Provider>) {
+        let hook = self.on_session_provider.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(session_id, provider);
         }
     }
 
@@ -61,6 +75,7 @@ impl ProviderManager {
             .await
             .map_err(|e| anyhow!("Failed to propagate mode to provider: {e}"))?;
         *slot = Some(provider.clone());
+        self.session_provider_started(&session.id, &provider);
         Ok(provider)
     }
 
@@ -75,6 +90,7 @@ impl ProviderManager {
     }
 
     pub async fn set_provider(&self, session_id: &str, provider: Arc<dyn Provider>) {
+        self.session_provider_started(session_id, &provider);
         *self.slot(session_id).lock().await = Some(provider);
     }
 

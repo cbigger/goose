@@ -657,6 +657,7 @@ impl CliSession {
                 self.ensure_extensions_loaded(true).await?;
             }
 
+            self.show_agent_initiated_messages().await?;
             self.display_context_usage().await?;
 
             let conversation_strings: Vec<String> = self
@@ -682,6 +683,24 @@ impl CliSession {
                 .await?;
         }
 
+        Ok(())
+    }
+
+    /// The agent can keep working after a turn ends. What it produced meanwhile is
+    /// saved to the session; show it before asking for the next input.
+    async fn show_agent_initiated_messages(&mut self) -> Result<()> {
+        let session = self
+            .services
+            .session_manager
+            .get_session(&self.session_id, true)
+            .await?;
+        let Some(saved) = session.conversation else {
+            return Ok(());
+        };
+        for message in unseen_agent_initiated_messages(&self.messages, &saved) {
+            output::render_message(&message, self.debug);
+            self.messages.push(message);
+        }
         Ok(())
     }
 
@@ -2864,6 +2883,26 @@ fn build_switched_model_config(
         .map_err(|e| anyhow::anyhow!("Failed to create model configuration: {e}"))
 }
 
+fn unseen_agent_initiated_messages(known: &Conversation, saved: &Conversation) -> Vec<Message> {
+    let known_ids: HashSet<&str> = known
+        .messages()
+        .iter()
+        .filter_map(|message| message.id.as_deref())
+        .collect();
+    saved
+        .messages()
+        .iter()
+        .filter(|message| {
+            message.metadata.agent_initiated
+                && message
+                    .id
+                    .as_deref()
+                    .is_some_and(|id| !known_ids.contains(id))
+        })
+        .cloned()
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2875,6 +2914,47 @@ mod tests {
     use std::collections::HashMap;
     use std::time::Duration;
     use test_case::test_case;
+
+    #[test]
+    fn agent_initiated_messages_the_cli_has_not_shown_are_selected_in_order() {
+        let shown_late = Message::assistant()
+            .with_id("late-1")
+            .with_text("first report")
+            .with_agent_initiated();
+        let known = Conversation::new_unvalidated([
+            Message::user()
+                .with_id("user-1")
+                .with_text("start the build"),
+            Message::assistant().with_id("reply-1").with_text("started"),
+            shown_late.clone(),
+        ]);
+        let unseen_a = Message::assistant()
+            .with_id("late-2")
+            .with_text("build passed")
+            .with_agent_initiated();
+        let unseen_b = Message::assistant()
+            .with_id("late-3")
+            .with_text("tests passed")
+            .with_agent_initiated();
+        let saved = Conversation::new_unvalidated([
+            Message::user()
+                .with_id("user-1")
+                .with_text("start the build"),
+            Message::assistant().with_id("reply-1").with_text("started"),
+            shown_late,
+            unseen_a.clone(),
+            Message::assistant()
+                .with_id("reply-2")
+                .with_text("not late"),
+            unseen_b.clone(),
+        ]);
+
+        let unseen = unseen_agent_initiated_messages(&known, &saved);
+        assert_eq!(
+            unseen.iter().map(|m| m.id.as_deref()).collect::<Vec<_>>(),
+            vec![Some("late-2"), Some("late-3")]
+        );
+    }
 
     #[test]
     fn json_output_keeps_a_separate_output_limit_marker() {

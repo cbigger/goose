@@ -10,6 +10,7 @@ import { toolNotificationChange } from './toolNotifications';
 import {
   type AcpChatStateChange,
   type AdapterState,
+  applyAgentInitiatedMeta,
   applyInferenceMeta,
   DEFAULT_VISIBLE_MESSAGE_METADATA,
   type GooseMessageMeta,
@@ -28,6 +29,7 @@ export function applyToolCall(state: AdapterState, update: ToolCall): AcpChatSta
   const gooseMeta = getGooseMessageMeta(update);
   const message = getOrCreateAssistantMessageForUpdate(state, gooseMeta);
   applyInferenceMeta(message, gooseMeta);
+  applyAgentInitiatedMeta(message, gooseMeta);
 
   if (
     message.content.some(

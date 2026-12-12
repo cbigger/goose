@@ -609,6 +609,7 @@ impl StateMachineServices {
             .runtime
             .runs
             .set_services(Arc::downgrade(&services));
+        services.consume_late_turns(super::late_turns::QUIET_PERIOD);
         if let Some(scheduler) = &services.scheduler {
             scheduler.run_jobs_on(&services);
         }
@@ -783,6 +784,18 @@ impl StateMachineServices {
         tool_inspection_manager.add_inspector(Box::new(RepetitionInspector::new(None)));
 
         tool_inspection_manager
+    }
+
+    /// Every provider that starts serving a session hands what its agent produces
+    /// outside a turn to a consumer that saves it and forwards it to the client.
+    pub(super) fn consume_late_turns(self: &Arc<Self>, quiet_period: std::time::Duration) {
+        let services = Arc::downgrade(self);
+        self.providers
+            .set_session_provider_hook(Arc::new(move |session_id, provider| {
+                if let Some(services) = services.upgrade() {
+                    super::late_turns::consume(&services, session_id, provider, quiet_period);
+                }
+            }));
     }
 
     pub async fn provider(&self, session_id: &str) -> Result<Arc<dyn Provider>> {
@@ -1812,6 +1825,7 @@ mod tests {
             crate::agents::Attachment {
                 client,
                 session_names: None,
+                late_turns: None,
             }
         }
 
