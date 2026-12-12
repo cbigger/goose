@@ -100,7 +100,7 @@ enum ClientRequest {
     Prompt {
         session_id: SessionId,
         content: Vec<ContentBlock>,
-        response_tx: mpsc::Sender<AcpUpdate>,
+        response_tx: mpsc::UnboundedSender<AcpUpdate>,
     },
 }
 
@@ -607,8 +607,8 @@ impl AcpProvider {
         &self,
         session_id: SessionId,
         content: Vec<ContentBlock>,
-    ) -> Result<mpsc::Receiver<AcpUpdate>> {
-        let (response_tx, response_rx) = mpsc::channel(64);
+    ) -> Result<mpsc::UnboundedReceiver<AcpUpdate>> {
+        let (response_tx, response_rx) = mpsc::unbounded_channel();
         self.tx
             .as_ref()
             .unwrap()
@@ -1071,7 +1071,7 @@ impl Provider for AcpProvider {
                                 // seen and rejected this memo, so rebuilding it on a later
                                 // turn would reproduce the rejection forever.
                                 handoff_claim_guard.commit();
-                                let (response_tx, response_rx) = mpsc::channel(64);
+                                let (response_tx, response_rx) = mpsc::unbounded_channel();
                                 let request = ClientRequest::Prompt {
                                     session_id,
                                     content: blocks,
@@ -1120,7 +1120,7 @@ impl Drop for AcpProvider {
 struct AcpClientLoop {
     config: AcpProviderConfig,
     goose_mode: Arc<Mutex<GooseMode>>,
-    prompt_response_tx: Arc<Mutex<Option<mpsc::Sender<AcpUpdate>>>>,
+    prompt_response_tx: Arc<Mutex<Option<mpsc::UnboundedSender<AcpUpdate>>>>,
     pending_tool_updates: Arc<Mutex<HashMap<String, AccumulatedToolCall>>>,
     context_size: Arc<AtomicU64>,
     effort: AcpEffortState,
@@ -1270,13 +1270,13 @@ impl AcpClientLoop {
                                     content: ContentBlock::Text(text),
                                     ..
                                 }) => {
-                                    let _ = tx.try_send(AcpUpdate::Text(text));
+                                    let _ = tx.send(AcpUpdate::Text(text));
                                 }
                                 SessionUpdate::AgentThoughtChunk(ContentChunk {
                                     content: ContentBlock::Text(TextContent { text, .. }),
                                     ..
                                 }) => {
-                                    let _ = tx.try_send(AcpUpdate::Thought(text));
+                                    let _ = tx.send(AcpUpdate::Thought(text));
                                 }
                                 SessionUpdate::ToolCall(tool_call) => {
                                     let id = tool_call.tool_call_id.0.to_string();
@@ -1308,7 +1308,7 @@ impl AcpClientLoop {
                                     // tool_meta for stable categorization, and the
                                     // goose.external_dispatch marker keeps `name` off the
                                     // agent loop's routing/auth paths.
-                                    let _ = tx.try_send(AcpUpdate::ToolCallStart {
+                                    let _ = tx.send(AcpUpdate::ToolCallStart {
                                         id: id.clone(),
                                         name: tool_call.title.clone(),
                                         kind: tool_call.kind,
@@ -1320,7 +1320,7 @@ impl AcpClientLoop {
                                         } else {
                                             Some(accumulated.content)
                                         };
-                                        let _ = tx.try_send(AcpUpdate::ToolCallComplete {
+                                        let _ = tx.send(AcpUpdate::ToolCallComplete {
                                             id,
                                             raw_output: accumulated.raw_output,
                                             content,
@@ -1366,7 +1366,7 @@ impl AcpClientLoop {
                                         } else {
                                             Some(accumulated.content)
                                         };
-                                        let _ = tx.try_send(AcpUpdate::ToolCallComplete {
+                                        let _ = tx.send(AcpUpdate::ToolCallComplete {
                                             id,
                                             raw_output: accumulated.raw_output,
                                             content,
@@ -1400,7 +1400,7 @@ impl AcpClientLoop {
                             return Err(agent_client_protocol::Error::internal_error());
                         }
 
-                        tx.try_send(AcpUpdate::PermissionRequest {
+                        tx.send(AcpUpdate::PermissionRequest {
                             request: Box::new(request),
                             response_tx,
                         })
@@ -1526,7 +1526,7 @@ async fn handle_requests(
     goose_mode: Arc<Mutex<GooseMode>>,
     cx: ConnectionTo<Agent>,
     rx: &mut mpsc::Receiver<ClientRequest>,
-    prompt_response_tx: Arc<Mutex<Option<mpsc::Sender<AcpUpdate>>>>,
+    prompt_response_tx: Arc<Mutex<Option<mpsc::UnboundedSender<AcpUpdate>>>>,
     session_state: AcpSessionState,
     init_tx: oneshot::Sender<Result<InitializeResponse>>,
 ) -> Result<(), agent_client_protocol::Error> {
@@ -1700,27 +1700,42 @@ async fn handle_requests(
             } => {
                 *prompt_response_tx.lock().unwrap() = Some(response_tx.clone());
 
-                let response: Result<PromptResponse, _> = cx
+                // The ordered callback runs before the dispatch loop handles any later
+                // notification, so an update sent right after the prompt response sees
+                // the prompt as finished instead of landing in a stream that stopped reading.
+                let (finished_tx, finished_rx) = oneshot::channel();
+                let finishing_prompt_response_tx = prompt_response_tx.clone();
+                let finishing_response_tx = response_tx.clone();
+                let registered = cx
                     .send_request(PromptRequest::new(session_id, content))
-                    .block_task()
-                    .await;
+                    .on_receiving_result(move |response: Result<PromptResponse, _>| async move {
+                        *finishing_prompt_response_tx.lock().unwrap() = None;
+                        let update = match response {
+                            Ok(r) => AcpUpdate::Complete(r.stop_reason, r.usage),
+                            Err(e) => AcpUpdate::Error(e),
+                        };
+                        log_undelivered(
+                            finishing_response_tx.send(update),
+                            AGENT_METHOD_NAMES.session_prompt,
+                        );
+                        let _ = finished_tx.send(());
+                        Ok(())
+                    });
 
-                match response {
-                    Ok(r) => {
-                        log_undelivered(
-                            response_tx.try_send(AcpUpdate::Complete(r.stop_reason, r.usage)),
-                            AGENT_METHOD_NAMES.session_prompt,
-                        );
-                    }
-                    Err(e) => {
-                        log_undelivered(
-                            response_tx.try_send(AcpUpdate::Error(e)),
-                            AGENT_METHOD_NAMES.session_prompt,
-                        );
-                    }
+                let unfinished = match registered {
+                    Ok(()) => finished_rx
+                        .await
+                        .err()
+                        .map(|_| agent_client_protocol::Error::internal_error()),
+                    Err(e) => Some(e),
+                };
+                if let Some(e) = unfinished {
+                    *prompt_response_tx.lock().unwrap() = None;
+                    log_undelivered(
+                        response_tx.send(AcpUpdate::Error(e)),
+                        AGENT_METHOD_NAMES.session_prompt,
+                    );
                 }
-
-                *prompt_response_tx.lock().unwrap() = None;
             }
         }
     }
@@ -2902,11 +2917,9 @@ mod tests {
         let server = tokio::spawn(async move {
             for _ in 0..2 {
                 if let Some(ClientRequest::Prompt { response_tx, .. }) = rx.recv().await {
-                    let _ = response_tx
-                        .send(AcpUpdate::Error(
-                            agent_client_protocol::Error::internal_error().data("prompt too large"),
-                        ))
-                        .await;
+                    let _ = response_tx.send(AcpUpdate::Error(
+                        agent_client_protocol::Error::internal_error().data("prompt too large"),
+                    ));
                 }
             }
             if let Some(ClientRequest::Prompt {
@@ -2916,9 +2929,7 @@ mod tests {
             }) = rx.recv().await
             {
                 let _ = next_content_tx.send(content);
-                let _ = response_tx
-                    .send(AcpUpdate::Complete(StopReason::EndTurn, None))
-                    .await;
+                let _ = response_tx.send(AcpUpdate::Complete(StopReason::EndTurn, None));
             }
         });
 
@@ -2953,9 +2964,7 @@ mod tests {
         ];
         let server = tokio::spawn(async move {
             if let Some(ClientRequest::Prompt { response_tx, .. }) = rx.recv().await {
-                let _ = response_tx
-                    .send(AcpUpdate::Complete(StopReason::Cancelled, None))
-                    .await;
+                let _ = response_tx.send(AcpUpdate::Complete(StopReason::Cancelled, None));
             }
         });
 
@@ -2979,9 +2988,7 @@ mod tests {
         ];
         let server = tokio::spawn(async move {
             if let Some(ClientRequest::Prompt { response_tx, .. }) = rx.recv().await {
-                let _ = response_tx
-                    .send(AcpUpdate::Complete(StopReason::Refusal, None))
-                    .await;
+                let _ = response_tx.send(AcpUpdate::Complete(StopReason::Refusal, None));
             }
         });
 
@@ -3005,9 +3012,7 @@ mod tests {
         ];
         let server = tokio::spawn(async move {
             if let Some(ClientRequest::Prompt { response_tx, .. }) = rx.recv().await {
-                let _ = response_tx
-                    .send(AcpUpdate::Complete(StopReason::EndTurn, None))
-                    .await;
+                let _ = response_tx.send(AcpUpdate::Complete(StopReason::EndTurn, None));
             }
         });
 
@@ -3072,7 +3077,9 @@ mod tests {
         );
     }
 
-    fn expect_prompt(request: ClientRequest) -> (Vec<ContentBlock>, mpsc::Sender<AcpUpdate>) {
+    fn expect_prompt(
+        request: ClientRequest,
+    ) -> (Vec<ContentBlock>, mpsc::UnboundedSender<AcpUpdate>) {
         match request {
             ClientRequest::Prompt {
                 content,
@@ -3109,7 +3116,6 @@ mod tests {
             .send(AcpUpdate::Error(
                 agent_client_protocol::Error::invalid_request().data("Prompt is too long"),
             ))
-            .await
             .unwrap();
 
         let (content, response_tx) = expect_prompt(rx.recv().await.unwrap());
@@ -3117,7 +3123,6 @@ mod tests {
         assert_eq!(prompt_text(&content[0]), "current request");
         response_tx
             .send(AcpUpdate::Complete(StopReason::EndTurn, None))
-            .await
             .unwrap();
 
         let results = handle.await.unwrap();
@@ -3150,7 +3155,6 @@ mod tests {
                 .send(AcpUpdate::Error(
                     agent_client_protocol::Error::invalid_request().data("Prompt is too long"),
                 ))
-                .await
                 .unwrap();
         }
 
@@ -3187,7 +3191,6 @@ mod tests {
             .send(AcpUpdate::Error(
                 agent_client_protocol::Error::auth_required(),
             ))
-            .await
             .unwrap();
 
         // As above: a retry would leave the stream waiting on a prompt nothing serves.
@@ -3223,9 +3226,7 @@ mod tests {
             else {
                 return Vec::new();
             };
-            let _ = response_tx
-                .send(AcpUpdate::Complete(StopReason::EndTurn, None))
-                .await;
+            let _ = response_tx.send(AcpUpdate::Complete(StopReason::EndTurn, None));
             content
         });
 
@@ -3266,7 +3267,6 @@ mod tests {
                 agent_client_protocol::Error::internal_error()
                     .data(serde_json::json!({ "reason": crate::acp::CREDITS_EXHAUSTED_REASON })),
             ))
-            .await
             .unwrap();
 
         // A retry here would leave the stream waiting on a prompt nothing serves, so bound
