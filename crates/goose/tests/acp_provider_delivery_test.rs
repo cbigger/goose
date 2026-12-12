@@ -14,8 +14,9 @@ use oi_kit_providers::conversation::token_usage::ProviderUsage;
 use oi_kit_providers::model::ModelConfig;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use tokio::time::{sleep, Duration};
+use tokio::time::{sleep, timeout, Duration};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 const SESSION: &str = "scripted-session";
@@ -25,6 +26,7 @@ enum PromptScript {
     EndTurnThenChunk(&'static str),
     Text(&'static str),
     Fail,
+    ChunkThenNeverAnswer(&'static str),
 }
 
 fn text_chunk(cx: &ConnectionTo<agent_client_protocol::Client>, text: impl Into<String>) {
@@ -37,7 +39,16 @@ fn text_chunk(cx: &ConnectionTo<agent_client_protocol::Client>, text: impl Into<
     .expect("agent should send a chunk");
 }
 
+type NotificationCallback = Arc<dyn Fn(SessionNotification) + Send + Sync>;
+
 async fn connect(scripts: Vec<PromptScript>) -> (AcpProvider, JoinHandle<()>) {
+    connect_observed(scripts, None).await
+}
+
+async fn connect_observed(
+    scripts: Vec<PromptScript>,
+    notification_callback: Option<NotificationCallback>,
+) -> (AcpProvider, JoinHandle<()>) {
     let (client_read, agent_write) = tokio::io::duplex(64 * 1024);
     let (agent_read, client_write) = tokio::io::duplex(64 * 1024);
     let scripts = Arc::new(Mutex::new(VecDeque::from(scripts)));
@@ -84,6 +95,12 @@ async fn connect(scripts: Vec<PromptScript>) -> (AcpProvider, JoinHandle<()>) {
                             text_chunk(&cx, text);
                             responder.respond(PromptResponse::new(StopReason::EndTurn))
                         }
+                        PromptScript::ChunkThenNeverAnswer(text) => {
+                            text_chunk(&cx, text);
+                            let _unanswered = responder;
+                            std::future::pending::<()>().await;
+                            Ok(())
+                        }
                         PromptScript::Fail => responder.respond_with_error(
                             agent_client_protocol::Error::internal_error().data("scripted failure"),
                         ),
@@ -112,7 +129,7 @@ async fn connect(scripts: Vec<PromptScript>) -> (AcpProvider, JoinHandle<()>) {
             session_config_options: vec![],
             model_config_option_id: None,
             mode_mapping: HashMap::new(),
-            notification_callback: None,
+            notification_callback,
         },
         ByteStreams::new(client_write.compat_write(), client_read.compat()),
     )
@@ -176,24 +193,42 @@ async fn slow_consumer_receives_every_chunk_and_the_usage() {
     agent.abort();
 }
 
-#[tokio::test]
+// The race needs the stream's reader to fall behind the dispatch loop, so one
+// connection only shows it some of the time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn chunk_after_prompt_response_stays_out_of_the_finished_turn() {
-    let (provider, agent) = connect(vec![
-        PromptScript::EndTurnThenChunk("after-response"),
-        PromptScript::Text("second-turn"),
-    ])
-    .await;
+    for attempt in 0..100 {
+        let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
+        let callback: NotificationCallback = Arc::new(move |notification| {
+            let _ = seen_tx.send(notification);
+        });
+        let (provider, agent) = connect_observed(
+            vec![
+                PromptScript::EndTurnThenChunk("after-response"),
+                PromptScript::Text("second-turn"),
+            ],
+            Some(callback),
+        )
+        .await;
 
-    let first = run_turn(&provider, "first", Duration::ZERO).await;
-    assert_eq!(first.text, "");
-    assert!(!first.errored);
+        let first = run_turn(&provider, "first", Duration::ZERO).await;
+        assert_eq!(first.text, "", "attempt {attempt}");
+        assert!(!first.errored, "attempt {attempt}");
 
-    let second = run_turn(&provider, "second", Duration::ZERO).await;
-    assert_eq!(second.text, "second-turn");
-    assert!(!second.errored);
+        // The second prompt must not start before the client has handled the
+        // post-response chunk, or that chunk rightly belongs to the second turn.
+        timeout(Duration::from_secs(5), seen_rx.recv())
+            .await
+            .expect("the post-response chunk should reach the client")
+            .expect("notification channel open");
 
-    drop(provider);
-    agent.abort();
+        let second = run_turn(&provider, "second", Duration::ZERO).await;
+        assert_eq!(second.text, "second-turn", "attempt {attempt}");
+        assert!(!second.errored, "attempt {attempt}");
+
+        drop(provider);
+        agent.abort();
+    }
 }
 
 #[tokio::test]
@@ -210,4 +245,37 @@ async fn prompt_error_response_ends_the_turn_and_keeps_the_connection() {
 
     drop(provider);
     agent.abort();
+}
+
+#[tokio::test]
+async fn agent_closing_before_answering_ends_the_turn_with_an_error() {
+    let (provider, agent) = connect(vec![PromptScript::ChunkThenNeverAnswer("partial")]).await;
+
+    let model = ModelConfig::new("test-model");
+    let messages = [Message::user().with_text("go")];
+    let mut stream = provider
+        .stream(&model, "", &messages, &[])
+        .await
+        .expect("prompt should be sent");
+
+    let (first, _) = stream
+        .next()
+        .await
+        .expect("the chunk should arrive")
+        .expect("the chunk should not be an error");
+    assert_eq!(first.expect("chunk message").as_concat_text(), "partial");
+
+    agent.abort();
+    let _ = agent.await;
+
+    let errored = timeout(Duration::from_secs(5), async {
+        let mut errored = false;
+        while let Some(item) = stream.next().await {
+            errored |= item.is_err();
+        }
+        errored
+    })
+    .await
+    .expect("the turn should end once the agent is gone");
+    assert!(errored, "the turn should end with an error");
 }

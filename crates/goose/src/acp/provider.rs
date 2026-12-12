@@ -1723,10 +1723,10 @@ async fn handle_requests(
                     });
 
                 let unfinished = match registered {
-                    Ok(()) => finished_rx
-                        .await
-                        .err()
-                        .map(|_| agent_client_protocol::Error::internal_error()),
+                    Ok(()) => finished_rx.await.err().map(|_| {
+                        agent_client_protocol::Error::internal_error()
+                            .data("ACP agent closed before answering the prompt")
+                    }),
                     Err(e) => Some(e),
                 };
                 if let Some(e) = unfinished {
