@@ -1306,6 +1306,7 @@ impl AcpConnection {
                 let Some(connection) = connection.upgrade() else {
                     break;
                 };
+                tool_requests.retain(|session_id, _| connection.has_session(session_id));
                 if !connection.has_session(&session_id) {
                     continue;
                 }
@@ -1314,7 +1315,7 @@ impl AcpConnection {
                     session_id: session_id.clone(),
                     cancel_token: None,
                 };
-                let requests = tool_requests.entry(session_id).or_default();
+                let requests = tool_requests.entry(session_id.clone()).or_default();
                 for content in &message.content {
                     if let MessageContent::ToolRequest(request) = content {
                         requests.insert(request.id.clone(), request.clone());
@@ -1332,6 +1333,12 @@ impl AcpConnection {
                     {
                         warn!(session_id = %acp_session_id, %error, "Failed to forward a late agent message");
                     }
+                    if let MessageContent::ToolResponse(response) = content {
+                        requests.remove(&response.id);
+                    }
+                }
+                if requests.is_empty() {
+                    tool_requests.remove(&session_id);
                 }
             }
         });

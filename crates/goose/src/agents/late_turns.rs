@@ -2,10 +2,11 @@
 //! report on background work that finished after its prompt had been answered.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tracing::{error, warn};
 
 use super::services::StateMachineServices;
@@ -29,22 +30,73 @@ pub(super) fn consume(
     let Some(events) = provider.take_agent_initiated_events() else {
         return;
     };
+    let (registration, flushes) = services.late_turn_flushes.register(session_id);
     let consumer = LateTurnConsumer {
         services: Arc::downgrade(services),
         provider: Arc::downgrade(provider),
         session_id: session_id.to_string(),
+        registration,
         open: None,
         saved_ids: HashSet::new(),
         continued_ids: HashMap::new(),
         inference: None,
     };
-    tokio::spawn(consumer.run(events, quiet_period));
+    tokio::spawn(consumer.run(events, flushes, quiet_period));
+}
+
+type FlushRequest = oneshot::Sender<()>;
+
+/// Lets a new user message wait until what the agent produced before it is saved, so the
+/// session keeps the order in which things arrived.
+#[derive(Default)]
+pub(super) struct LateTurnFlushes {
+    next_registration: AtomicU64,
+    consumers: std::sync::Mutex<HashMap<String, (u64, mpsc::UnboundedSender<FlushRequest>)>>,
+}
+
+impl LateTurnFlushes {
+    fn register(&self, session_id: &str) -> (u64, mpsc::UnboundedReceiver<FlushRequest>) {
+        let registration = self.next_registration.fetch_add(1, Ordering::Relaxed);
+        let (requests, received) = mpsc::unbounded_channel();
+        self.consumers
+            .lock()
+            .unwrap()
+            .insert(session_id.to_string(), (registration, requests));
+        (registration, received)
+    }
+
+    fn unregister(&self, session_id: &str, registration: u64) {
+        let mut consumers = self.consumers.lock().unwrap();
+        if consumers
+            .get(session_id)
+            .is_some_and(|(current, _)| *current == registration)
+        {
+            consumers.remove(session_id);
+        }
+    }
+
+    pub(super) async fn flush(&self, session_id: &str) {
+        let requests = self
+            .consumers
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .map(|(_, requests)| requests.clone());
+        let Some(requests) = requests else {
+            return;
+        };
+        let (done, saved) = oneshot::channel();
+        if requests.send(done).is_ok() {
+            let _ = saved.await;
+        }
+    }
 }
 
 struct LateTurnConsumer {
     services: Weak<StateMachineServices>,
     provider: Weak<dyn Provider>,
     session_id: String,
+    registration: u64,
     /// The message still being streamed, merged from its chunks.
     open: Option<Conversation>,
     /// Ids saved during the current run. A chunk that continues one of them after a
@@ -58,22 +110,42 @@ impl LateTurnConsumer {
     async fn run(
         mut self,
         mut events: mpsc::UnboundedReceiver<AgentInitiatedEvent>,
+        mut flushes: mpsc::UnboundedReceiver<FlushRequest>,
         quiet_period: Duration,
     ) {
         loop {
-            match tokio::time::timeout(quiet_period, events.recv()).await {
-                Ok(Some(AgentInitiatedEvent::Message(chunk))) => self.receive(chunk).await,
-                Ok(Some(AgentInitiatedEvent::RunEnded)) => {
+            tokio::select! {
+                biased;
+                Some(done) = flushes.recv() => {
+                    while let Ok(event) = events.try_recv() {
+                        self.handle(event).await;
+                    }
                     self.save_open().await;
-                    self.saved_ids.clear();
-                    self.continued_ids.clear();
-                    self.inference = None;
+                    let _ = done.send(());
                 }
-                Ok(None) => {
-                    self.save_open().await;
-                    return;
-                }
-                Err(_quiet) => self.save_open().await,
+                event = tokio::time::timeout(quiet_period, events.recv()) => match event {
+                    Ok(Some(event)) => self.handle(event).await,
+                    Ok(None) => break,
+                    Err(_quiet) => self.save_open().await,
+                },
+            }
+        }
+        self.save_open().await;
+        if let Some(services) = self.services.upgrade() {
+            services
+                .late_turn_flushes
+                .unregister(&self.session_id, self.registration);
+        }
+    }
+
+    async fn handle(&mut self, event: AgentInitiatedEvent) {
+        match event {
+            AgentInitiatedEvent::Message(chunk) => self.receive(chunk).await,
+            AgentInitiatedEvent::RunEnded => {
+                self.save_open().await;
+                self.saved_ids.clear();
+                self.continued_ids.clear();
+                self.inference = None;
             }
         }
     }
@@ -209,6 +281,7 @@ mod tests {
     use crate::providers::base::MessageStream;
     use crate::session::session_manager::SessionType;
     use crate::session::{Session, SessionManager};
+    use futures::StreamExt;
     use oi_kit_providers::errors::ProviderError;
     use oi_kit_providers::model::ModelConfig;
     use rmcp::model::CallToolRequestParams;
@@ -396,6 +469,31 @@ mod tests {
                 Some("agent-session")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_late_message_still_streaming_is_saved_before_the_next_user_message() {
+        let setup = setup().await;
+
+        setup.send(text_chunk("run-1", "Build passed."));
+        let replies = setup
+            .services
+            .reply(
+                Message::user().with_text("what next?"),
+                crate::agents::types::SessionConfig {
+                    id: setup.session.id.clone(),
+                    schedule_id: None,
+                    max_turns: Some(1),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let _ = replies.collect::<Vec<_>>().await;
+
+        let saved = setup.saved().await;
+        assert_eq!(saved[0].as_concat_text(), "Build passed.");
+        assert_eq!(saved[1].as_concat_text(), "what next?");
     }
 
     #[tokio::test]

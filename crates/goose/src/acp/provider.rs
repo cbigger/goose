@@ -242,10 +242,19 @@ impl ToolCallBuffer {
 struct AcpMessageConverter {
     text_run: Option<(String, i64)>,
     thought_run: Option<(String, i64)>,
-    rejected_tool_calls: HashSet<String>,
+    /// Shared by the converters of every prompt and of late runs, because a tool call
+    /// can be rejected in one and complete in another.
+    rejected_tool_calls: Arc<Mutex<HashSet<String>>>,
 }
 
 impl AcpMessageConverter {
+    fn sharing_rejections(&self) -> Self {
+        Self {
+            rejected_tool_calls: Arc::clone(&self.rejected_tool_calls),
+            ..Default::default()
+        }
+    }
+
     /// The message for a content update; `None` for updates that are not content.
     fn content_message(&mut self, update: AcpUpdate) -> Option<Message> {
         match update {
@@ -295,7 +304,8 @@ impl AcpMessageConverter {
                 is_error,
             } => {
                 self.end_runs();
-                let result = if self.rejected_tool_calls.remove(&id) {
+                let rejected = self.rejected_tool_calls.lock().unwrap().remove(&id);
+                let result = if rejected {
                     CallToolResult::error(vec![RmcpContent::text("Tool call was denied.")])
                 } else {
                     let result_content = acp_tool_call_content_to_rmcp(content, raw_output);
@@ -320,7 +330,10 @@ impl AcpMessageConverter {
 
     fn record_decision(&mut self, tool_call_id: &str, decision: PermissionDecision) {
         if decision.should_record_rejection() {
-            self.rejected_tool_calls.insert(tool_call_id.to_string());
+            self.rejected_tool_calls
+                .lock()
+                .unwrap()
+                .insert(tool_call_id.to_string());
         }
     }
 }
@@ -396,11 +409,15 @@ impl LateTurns {
         state.converter.record_decision(tool_call_id, decision);
     }
 
+    fn prompt_converter(&self) -> AcpMessageConverter {
+        self.0.lock().unwrap().converter.sharing_rejections()
+    }
+
     /// Closes the current late run and returns the permission requests still waiting
     /// for an answer, which the caller cancels.
     fn end_run(&self) -> Vec<String> {
         let mut state = self.0.lock().unwrap();
-        state.converter = AcpMessageConverter::default();
+        state.converter.end_runs();
         if std::mem::take(&mut state.run_open) {
             if let Some(events) = &state.events {
                 let _ = events.send(AgentInitiatedEvent::RunEnded);
@@ -1166,10 +1183,11 @@ impl Provider for AcpProvider {
 
         let model_name = model_config.model_name.clone();
 
+        let mut converter = self.late_turns.prompt_converter();
+
         Ok(Box::pin(try_stream! {
             let mut bare_retry = bare_retry;
             let mut updates_seen = 0usize;
-            let mut converter = AcpMessageConverter::default();
 
             while let Some(update) = rx.recv().await {
                 updates_seen += 1;

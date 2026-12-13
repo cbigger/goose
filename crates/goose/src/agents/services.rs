@@ -348,6 +348,7 @@ pub struct StateMachineServices {
     pub(super) hook_manager: crate::hooks::HookManager,
     turn_settings: Option<TurnSettings>,
     disabled_extension_keys: Arc<HashSet<String>>,
+    pub(super) late_turn_flushes: super::late_turns::LateTurnFlushes,
 }
 
 fn user_event(event: AgentEvent) -> Option<AgentEvent> {
@@ -604,6 +605,7 @@ impl StateMachineServices {
             }),
             turn_settings: config.turn_settings,
             disabled_extension_keys,
+            late_turn_flushes: Default::default(),
         });
         services
             .runtime
@@ -1122,6 +1124,7 @@ impl StateMachineServices {
                 .apply()
                 .await?;
         }
+        self.late_turn_flushes.flush(&session_id).await;
         session_manager
             .add_message(&session_config.id, &user_message)
             .await?;

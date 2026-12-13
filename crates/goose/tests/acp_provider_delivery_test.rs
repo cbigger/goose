@@ -518,6 +518,41 @@ async fn late_permission_with_nobody_listening_is_rejected() {
 }
 
 #[tokio::test]
+async fn tool_rejected_outside_a_prompt_shows_as_denied_when_it_completes_in_the_next() {
+    let mut harness = connect_in_mode(
+        vec![
+            PromptScript::EndTurnThenPermission("perm-1"),
+            PromptScript::Updates {
+                before: vec![SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                    "perm-1",
+                    ToolCallUpdateFields::new()
+                        .status(ToolCallStatus::Completed)
+                        .content(tool_output("ran anyway")),
+                ))],
+                after: vec![],
+            },
+        ],
+        GooseMode::Approve,
+    )
+    .await;
+
+    run_turn(&harness.provider, "go", Duration::ZERO).await;
+    harness.permission_result().await.unwrap();
+    let next = run_turn(&harness.provider, "next", Duration::ZERO).await;
+
+    let [completion] = next.messages.as_slice() else {
+        panic!("expected only the tool completion");
+    };
+    let MessageContent::ToolResponse(response) = &completion.content[0] else {
+        panic!("expected a tool response");
+    };
+    let output = serde_json::to_string(&response.tool_result).unwrap();
+    assert!(output.contains("Tool call was denied."), "{output}");
+    assert!(!output.contains("ran anyway"), "{output}");
+    harness.finish();
+}
+
+#[tokio::test]
 async fn tool_call_output_survives_the_next_prompt() {
     let harness = connect(vec![
         PromptScript::Updates {
