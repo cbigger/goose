@@ -281,6 +281,7 @@ fn fix_messages(messages: Vec<Message>) -> (Vec<Message>, Vec<String>) {
         fix_empty_tool_results,
         fix_tool_calling,
         merge_consecutive_messages,
+        drop_separated_tool_results,
         dedupe_signed_thinking,
         fix_lead_trail,
         populate_if_empty,
@@ -511,6 +512,79 @@ fn fix_tool_calling(mut messages: Vec<Message>) -> (Vec<Message>, Vec<String>) {
     }
     let (messages, empty_removed) = remove_empty_messages(messages);
     issues.extend(empty_removed);
+    (messages, issues)
+}
+
+/// Providers expect a tool result in the user turn right after the one that called the
+/// tool. That turn can span several user messages, and messages holding only action
+/// requests (elicitations and their answers) are never sent, so neither separates a call
+/// from its result. An agent working in the background can deliver a result after
+/// another assistant turn; such a call and its result are dropped rather than moved, so
+/// the history keeps the order in which things happened.
+fn drop_separated_tool_results(messages: Vec<Message>) -> (Vec<Message>, Vec<String>) {
+    let sent_to_provider = |message: &&Message| {
+        message
+            .content
+            .iter()
+            .any(|content| !matches!(content, MessageContentBlock::ActionRequired(_)))
+    };
+    let mut separated = HashSet::new();
+    for (index, message) in messages.iter().enumerate() {
+        if message.role != Role::Assistant {
+            continue;
+        }
+        let next_turn: Vec<&Message> = messages[index + 1..]
+            .iter()
+            .filter(sent_to_provider)
+            .take_while(|next| next.role == Role::User)
+            .collect();
+        for content in &message.content {
+            if let MessageContentBlock::ToolRequest(request) = content {
+                let answered_next = next_turn.iter().any(|next| {
+                    next.content.iter().any(|content| {
+                        matches!(content, MessageContentBlock::ToolResponse(response) if response.id == request.id)
+                    })
+                });
+                if !answered_next {
+                    separated.insert(request.id.clone());
+                }
+            }
+        }
+    }
+    if separated.is_empty() {
+        return (messages, Vec::new());
+    }
+
+    let mut issues = Vec::new();
+    let messages = messages
+        .into_iter()
+        .map(|mut message| {
+            message.content.retain(|content| match content {
+                MessageContentBlock::ToolRequest(request) if separated.contains(&request.id) => {
+                    issues.push(format!(
+                        "Removed tool request '{}' whose result does not follow it",
+                        request.id
+                    ));
+                    false
+                }
+                MessageContentBlock::ToolResponse(response) if separated.contains(&response.id) => {
+                    issues.push(format!(
+                        "Removed tool response '{}' that does not follow its request",
+                        response.id
+                    ));
+                    false
+                }
+                _ => true,
+            });
+            message
+        })
+        .collect();
+    let (messages, empty_removed) = remove_empty_messages(messages);
+    issues.extend(empty_removed);
+    let (messages, merged) = merge_consecutive_messages(messages);
+    issues.extend(merged);
+    let (messages, merged_text) = merge_text_content_items(messages);
+    issues.extend(merged_text);
     (messages, issues)
 }
 
@@ -925,6 +999,116 @@ mod tests {
             merged.len(),
             1,
             "the request form still merges to satisfy role alternation"
+        );
+    }
+
+    fn background_tool_history(user_spoke_meanwhile: bool) -> Vec<Message> {
+        let mut messages = vec![
+            Message::user().with_text("start a background build"),
+            Message::assistant().with_tool_request(
+                "build",
+                Ok(CallToolRequestParams::new("build").with_arguments(object!({}))),
+            ),
+            Message::assistant().with_text("Started it in the background."),
+        ];
+        if user_spoke_meanwhile {
+            messages.push(Message::user().with_text("meanwhile, what is 2+2?"));
+            messages.push(Message::assistant().with_text("4"));
+        }
+        messages.push(Message::user().with_tool_response(
+            "build",
+            Ok(rmcp::model::CallToolResult::success(vec![
+                rmcp::model::ContentBlock::text("build passed"),
+            ])),
+        ));
+        messages.push(Message::assistant().with_text("The build passed."));
+        messages.push(Message::user().with_text("what next?"));
+        messages
+    }
+
+    #[test]
+    fn late_tool_result_right_after_its_call_is_kept() {
+        let (fixed, issues) = run_verify(background_tool_history(false));
+
+        assert_has_issues_unordered!(fixed, issues, "Merged consecutive assistant messages");
+        assert!(fixed[1]
+            .content
+            .iter()
+            .any(|content| matches!(content, MessageContentBlock::ToolRequest(_))));
+        assert!(fixed[2]
+            .content
+            .iter()
+            .any(|content| matches!(content, MessageContentBlock::ToolResponse(_))));
+    }
+
+    #[test]
+    fn tool_result_after_its_elicitation_is_kept() {
+        let messages = vec![
+            Message::user().with_text("ask me something"),
+            Message::assistant().with_tool_request(
+                "ask",
+                Ok(CallToolRequestParams::new("ask").with_arguments(object!({}))),
+            ),
+            Message::user()
+                .with_content(MessageContentBlock::action_required_elicitation_response(
+                    "e1",
+                    serde_json::json!({ "name": "Ada" }),
+                    rmcp::model::ElicitationAction::Accept,
+                ))
+                .agent_only(),
+            Message::assistant().with_content(MessageContentBlock::action_required_elicitation(
+                "e1",
+                "Your name?".to_string(),
+                serde_json::json!({}),
+            )),
+            Message::user().with_tool_response(
+                "ask",
+                Ok(rmcp::model::CallToolResult::success(vec![
+                    rmcp::model::ContentBlock::text("Ada"),
+                ])),
+            ),
+            Message::assistant().with_text("Hello Ada."),
+            Message::user().with_text("thanks"),
+        ];
+
+        let (fixed, issues) = run_verify(messages);
+
+        assert!(issues.is_empty(), "unexpected issues: {issues:?}");
+        assert!(fixed[4]
+            .content
+            .iter()
+            .any(|content| matches!(content, MessageContentBlock::ToolResponse(_))));
+    }
+
+    #[test]
+    fn late_tool_result_separated_from_its_call_is_dropped_with_the_call() {
+        let (fixed, issues) = run_verify(background_tool_history(true));
+
+        assert_has_issues_unordered!(
+            fixed,
+            issues,
+            "Merged consecutive assistant messages",
+            "Removed tool request 'build' whose result does not follow it",
+            "Removed tool response 'build' that does not follow its request",
+            "Removed empty message",
+            "Merged consecutive assistant messages",
+            "Merged text content",
+        );
+        assert!(fixed
+            .iter()
+            .all(|message| message.content.iter().all(|content| !matches!(
+                content,
+                MessageContentBlock::ToolRequest(_) | MessageContentBlock::ToolResponse(_)
+            ))));
+        assert_eq!(
+            fixed.iter().map(|m| m.as_concat_text()).collect::<Vec<_>>(),
+            vec![
+                "start a background build",
+                "Started it in the background.",
+                "meanwhile, what is 2+2?",
+                "4The build passed.",
+                "what next?",
+            ]
         );
     }
 

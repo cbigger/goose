@@ -16,6 +16,8 @@ use crate::session::SessionNameUpdate;
 pub struct Attachment {
     pub client: ClientContext,
     pub session_names: Option<mpsc::UnboundedSender<SessionNameUpdate>>,
+    /// Messages the session's agent produced outside any turn, with the session id.
+    pub late_turns: Option<mpsc::UnboundedSender<(String, Message)>>,
 }
 
 /// Everything goose keeps for a live session besides its record: which connections have it
@@ -150,6 +152,18 @@ impl SessionRuntime {
             .get(session_id)
             .and_then(|connections| connections.last())
             .and_then(|(_, attachment)| attachment.session_names.clone())
+    }
+
+    pub(super) fn late_turns(
+        &self,
+        session_id: &str,
+    ) -> Option<mpsc::UnboundedSender<(String, Message)>> {
+        self.attachments
+            .lock()
+            .expect("session runtime poisoned")
+            .get(session_id)
+            .and_then(|connections| connections.last())
+            .and_then(|(_, attachment)| attachment.late_turns.clone())
     }
 
     pub(super) fn steer_queue(&self, session_id: &str) -> SteerQueue {

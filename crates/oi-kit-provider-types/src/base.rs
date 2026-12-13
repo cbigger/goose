@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::pin::Pin;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 use crate::{
     canonical::{
@@ -391,6 +391,16 @@ pub type MessageStream = Pin<
 #[cfg(target_arch = "wasm32")]
 pub type MessageStream =
     Pin<Box<dyn Stream<Item = Result<(Option<Message>, Option<ProviderUsage>), ProviderError>>>>;
+
+/// Output an agent produced outside any request, in the order it arrived.
+#[derive(Debug, Clone)]
+pub enum AgentInitiatedEvent {
+    /// A chunk shaped like the ones a provider's stream yields.
+    Message(Message),
+    /// The agent's unrequested output so far is complete, for example because
+    /// a new request is about to start.
+    RunEnded,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PermissionRouting {
@@ -788,6 +798,13 @@ pub trait Provider: MaybeSend + MaybeSync {
     /// Subscribe to provider-managed thinking-effort capability changes.
     /// Providers without an asynchronous capability source return `None`.
     fn subscribe_thinking_effort_support(&self) -> Option<watch::Receiver<ThinkingEffortSupport>> {
+        None
+    }
+
+    /// Take the receiver for output the provider's agent produces with no
+    /// request in flight. Only the first call gets it; providers whose agent
+    /// never works outside a request return `None`.
+    fn take_agent_initiated_events(&self) -> Option<mpsc::UnboundedReceiver<AgentInitiatedEvent>> {
         None
     }
 

@@ -6,6 +6,7 @@ import type { ContentBlock, Message } from '../../types/message';
 import {
   type AcpChatStateChange,
   type AdapterState,
+  applyAgentInitiatedMeta,
   applyInferenceMeta,
   DEFAULT_VISIBLE_MESSAGE_METADATA,
   getGooseMessageMeta,
@@ -46,6 +47,7 @@ export function applyContentChunk(
       existing.metadata.operationLogs = gooseMeta.operationLogs;
     }
     applyInferenceMeta(existing, gooseMeta);
+    applyAgentInitiatedMeta(existing, gooseMeta);
 
     if (shouldSkipFallbackChunk) {
       return messagesChangeWithLocalSteerConfirmation(state, existing, gooseMeta.steer);
@@ -81,6 +83,7 @@ export function applyContentChunk(
       },
     };
     applyInferenceMeta(message, gooseMeta);
+    applyAgentInitiatedMeta(message, gooseMeta);
     state.messages.push(message);
     // A steer this client never drew still streams; the next chunk appends to this one.
     if (gooseMeta.steer && role === 'user' && messageId && content.type === 'text') {
@@ -120,6 +123,7 @@ export function applyThoughtChunk(
     message.metadata.operationLogs = gooseMeta.operationLogs;
   }
   applyInferenceMeta(message, gooseMeta);
+  applyAgentInitiatedMeta(message, gooseMeta);
 
   const lastContent = message.content[message.content.length - 1];
   if (lastContent?.type === 'thinking') {

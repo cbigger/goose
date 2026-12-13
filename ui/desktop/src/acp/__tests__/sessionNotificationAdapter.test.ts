@@ -174,6 +174,33 @@ describe('createAcpSessionNotificationAdapter', () => {
         expect(firstContent(messages[1])).toMatchObject({ type: 'text', text: 'Question' });
       });
 
+      it('marks messages the agent produced on its own', () => {
+        const adapter = createAcpSessionNotificationAdapter();
+
+        const messages = expectOnlyMessagesChange(
+          adapter.apply(
+            acpUpdate({
+              sessionUpdate: 'agent_message_chunk',
+              content: { type: 'text', text: 'Build finished' },
+              _meta: { goose: { messageId: 'late-1', agentInitiated: true } },
+            } as SessionNotification['update'])
+          )
+        );
+        expect(messages[0].metadata.agentInitiated).toBe(true);
+
+        const replies = expectOnlyMessagesChange(
+          adapter.apply(
+            acpUpdate({
+              sessionUpdate: 'agent_message_chunk',
+              content: { type: 'text', text: 'A reply' },
+              _meta: { goose: { messageId: 'reply-1' } },
+            } as SessionNotification['update'])
+          )
+        );
+        expect(replies).toHaveLength(2);
+        expect(replies[1].metadata.agentInitiated).toBeUndefined();
+      });
+
       it('appends repeated adjacent text deltas', () => {
         const adapter = createAcpSessionNotificationAdapter();
 

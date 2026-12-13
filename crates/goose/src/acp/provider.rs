@@ -18,7 +18,7 @@ use async_stream::try_stream;
 use futures::future::BoxFuture;
 use oi_kit_providers::conversation::token_usage::{ProviderUsage, Usage};
 use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock as RmcpContent, Role, Tool};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -38,7 +38,7 @@ use crate::config::{Config, ExtensionConfig, GooseMode};
 use crate::conversation::message::{Message, MessageContent, TOOL_META_EXTERNAL_DISPATCH_KEY};
 use crate::permission::permission_confirmation::PrincipalType;
 use crate::permission::{Permission, PermissionConfirmation};
-use crate::providers::base::{MessageStream, PermissionRouting, Provider};
+use crate::providers::base::{AgentInitiatedEvent, MessageStream, PermissionRouting, Provider};
 use crate::subprocess::configure_subprocess;
 use crate::token_counter::create_token_counter;
 use crate::utils::sanitize_unicode_tags;
@@ -195,6 +195,241 @@ struct AccumulatedToolCall {
     content: Vec<ToolCallContent>,
 }
 
+/// Most tool calls a single agent keeps open at once before the oldest is forgotten.
+const TOOL_CALL_BUFFER_CAP: usize = 256;
+
+/// Output of tool calls that have not reached a terminal status yet. A call may
+/// outlast the prompt that started it, so the buffer is never cleared between
+/// prompts; the cap bounds what calls that never finish can hold on to.
+#[derive(Default)]
+struct ToolCallBuffer {
+    calls: HashMap<String, AccumulatedToolCall>,
+    arrival: VecDeque<String>,
+}
+
+impl ToolCallBuffer {
+    fn accumulate(
+        &mut self,
+        id: &str,
+        raw_output: Option<serde_json::Value>,
+        content: Vec<ToolCallContent>,
+    ) {
+        if !self.calls.contains_key(id) {
+            if self.calls.len() == TOOL_CALL_BUFFER_CAP {
+                if let Some(oldest) = self.arrival.pop_front() {
+                    self.calls.remove(&oldest);
+                }
+            }
+            self.arrival.push_back(id.to_string());
+        }
+        let call = self.calls.entry(id.to_string()).or_default();
+        if let Some(raw_output) = raw_output {
+            call.raw_output = Some(raw_output);
+        }
+        call.content.extend(content);
+    }
+
+    fn take(&mut self, id: &str) -> Option<AccumulatedToolCall> {
+        let call = self.calls.remove(id)?;
+        self.arrival.retain(|queued| queued != id);
+        Some(call)
+    }
+}
+
+/// Turns `AcpUpdate`s into the messages goose stores. Chunks of one contiguous text
+/// or thought run share an id and timestamp so clients coalesce them into one bubble.
+#[derive(Default)]
+struct AcpMessageConverter {
+    text_run: Option<(String, i64)>,
+    thought_run: Option<(String, i64)>,
+    /// Shared by the converters of every prompt and of late runs, because a tool call
+    /// can be rejected in one and complete in another.
+    rejected_tool_calls: Arc<Mutex<HashSet<String>>>,
+}
+
+impl AcpMessageConverter {
+    fn sharing_rejections(&self) -> Self {
+        Self {
+            rejected_tool_calls: Arc::clone(&self.rejected_tool_calls),
+            ..Default::default()
+        }
+    }
+
+    /// The message for a content update; `None` for updates that are not content.
+    fn content_message(&mut self, update: AcpUpdate) -> Option<Message> {
+        match update {
+            AcpUpdate::Text(text) => {
+                let (id, ts) = self.text_run.get_or_insert_with(fresh_text_run).clone();
+                Some(acp_text_update_message(text, id, ts))
+            }
+            AcpUpdate::Thought(text) => {
+                let (id, ts) = self.thought_run.get_or_insert_with(fresh_text_run).clone();
+                Some(
+                    Message::new(Role::Assistant, ts, vec![])
+                        .with_thinking(text, "")
+                        .with_visibility(true, false)
+                        .with_id(id),
+                )
+            }
+            AcpUpdate::ToolCallStart {
+                id,
+                name,
+                kind,
+                raw_input,
+            } => {
+                self.end_runs();
+                let mut params = CallToolRequestParams::new(name);
+                if let Some(serde_json::Value::Object(map)) = raw_input {
+                    params = params.with_arguments(map);
+                }
+                // external_dispatch tells the agent loop not to redispatch this
+                // call. goose.acp.kind preserves ACP's stable categorization for
+                // downstream consumers (metrics, observability, icon selection)
+                // independent of the display title we put in `name`.
+                let tool_meta = Some(serde_json::json!({
+                    TOOL_META_EXTERNAL_DISPATCH_KEY: true,
+                    "goose.acp.kind": kind,
+                }));
+                Some(Message::assistant().with_tool_request_with_metadata(
+                    id,
+                    Ok(params),
+                    None,
+                    tool_meta,
+                ))
+            }
+            AcpUpdate::ToolCallComplete {
+                id,
+                raw_output,
+                content,
+                is_error,
+            } => {
+                self.end_runs();
+                let rejected = self.rejected_tool_calls.lock().unwrap().remove(&id);
+                let result = if rejected {
+                    CallToolResult::error(vec![RmcpContent::text("Tool call was denied.")])
+                } else {
+                    let result_content = acp_tool_call_content_to_rmcp(content, raw_output);
+                    if is_error {
+                        CallToolResult::error(result_content)
+                    } else {
+                        CallToolResult::success(result_content)
+                    }
+                };
+                Some(Message::user().with_tool_response(id, Ok(result)))
+            }
+            AcpUpdate::PermissionRequest { .. } | AcpUpdate::Complete(..) | AcpUpdate::Error(_) => {
+                None
+            }
+        }
+    }
+
+    fn end_runs(&mut self) {
+        self.text_run = None;
+        self.thought_run = None;
+    }
+
+    fn record_decision(&mut self, tool_call_id: &str, decision: PermissionDecision) {
+        if decision.should_record_rejection() {
+            self.rejected_tool_calls
+                .lock()
+                .unwrap()
+                .insert(tool_call_id.to_string());
+        }
+    }
+}
+
+#[derive(Default)]
+struct LateTurnState {
+    events: Option<mpsc::UnboundedSender<AgentInitiatedEvent>>,
+    converter: AcpMessageConverter,
+    run_open: bool,
+    unanswered_permissions: HashSet<String>,
+}
+
+impl LateTurnState {
+    fn send(&mut self, message: Message) {
+        let Some(events) = &self.events else {
+            return;
+        };
+        if events
+            .send(AgentInitiatedEvent::Message(message.with_agent_initiated()))
+            .is_ok()
+        {
+            self.run_open = true;
+        }
+    }
+}
+
+/// What the agent sends while no prompt is in flight. It goes to whoever took the
+/// receiver from `take_agent_initiated_events`, and is dropped until someone does.
+#[derive(Clone, Default)]
+struct LateTurns(Arc<Mutex<LateTurnState>>);
+
+impl LateTurns {
+    fn subscribe(&self) -> Option<mpsc::UnboundedReceiver<AgentInitiatedEvent>> {
+        let mut state = self.0.lock().unwrap();
+        if state.events.is_some() {
+            return None;
+        }
+        let (events, receiver) = mpsc::unbounded_channel();
+        state.events = Some(events);
+        Some(receiver)
+    }
+
+    fn is_observed(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .events
+            .as_ref()
+            .is_some_and(|events| !events.is_closed())
+    }
+
+    fn emit(&self, update: AcpUpdate) {
+        let mut state = self.0.lock().unwrap();
+        if let Some(message) = state.converter.content_message(update) {
+            state.send(message);
+        }
+    }
+
+    fn await_permission(&self, tool_call_id: &str, action_required: Option<Message>) {
+        let mut state = self.0.lock().unwrap();
+        state.converter.end_runs();
+        state
+            .unanswered_permissions
+            .insert(tool_call_id.to_string());
+        if let Some(message) = action_required {
+            state.send(message);
+        }
+    }
+
+    fn record_decision(&self, tool_call_id: &str, decision: PermissionDecision) {
+        let mut state = self.0.lock().unwrap();
+        state.unanswered_permissions.remove(tool_call_id);
+        state.converter.record_decision(tool_call_id, decision);
+    }
+
+    fn prompt_converter(&self) -> AcpMessageConverter {
+        self.0.lock().unwrap().converter.sharing_rejections()
+    }
+
+    /// Closes the current late run and returns the permission requests still waiting
+    /// for an answer, which the caller cancels.
+    fn end_run(&self) -> Vec<String> {
+        let mut state = self.0.lock().unwrap();
+        state.converter.end_runs();
+        if std::mem::take(&mut state.run_open) {
+            if let Some(events) = &state.events {
+                let _ = events.send(AgentInitiatedEvent::RunEnded);
+            }
+        }
+        state.unanswered_permissions.drain().collect()
+    }
+}
+
+type PendingConfirmations =
+    Arc<TokioMutex<HashMap<String, oneshot::Sender<PermissionConfirmation>>>>;
+
 /// The single ACP session backing this provider instance.
 #[derive(Clone)]
 struct AcpSession {
@@ -278,9 +513,8 @@ pub struct AcpProvider {
 
     session: Mutex<AcpSession>,
 
-    pending_confirmations:
-        Arc<TokioMutex<HashMap<String, oneshot::Sender<PermissionConfirmation>>>>,
-    pending_tool_updates: Arc<Mutex<HashMap<String, AccumulatedToolCall>>>,
+    pending_confirmations: PendingConfirmations,
+    late_turns: LateTurns,
     /// True after the first ACP prompt completes with the handoff context committed.
     /// Failed or abandoned first prompts reset this so the next prompt can retry it.
     handoff_context_sent: Arc<AtomicBool>,
@@ -394,17 +628,19 @@ impl AcpProvider {
                 .map(|(_, value)| value.clone())
         });
         let goose_mode_shared = Arc::new(Mutex::new(goose_mode));
-        let pending_tool_updates: Arc<Mutex<HashMap<String, AccumulatedToolCall>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let pending_confirmations = PendingConfirmations::default();
+        let late_turns = LateTurns::default();
         let context_size = Arc::new(AtomicU64::new(0));
         let effort = AcpEffortState::new();
-        let client_loop = AcpClientLoop::new(
+        let client_loop = AcpClientLoop {
             config,
-            goose_mode_shared.clone(),
-            pending_tool_updates.clone(),
-            context_size.clone(),
-            effort.clone(),
-        );
+            goose_mode: goose_mode_shared.clone(),
+            prompt_response_tx: Arc::new(Mutex::new(None)),
+            pending_confirmations: pending_confirmations.clone(),
+            late_turns: late_turns.clone(),
+            context_size: context_size.clone(),
+            effort: effort.clone(),
+        };
         let (cancel_tx, cancel_rx) = oneshot::channel();
         let loop_thread = spawn_client_loop(run(client_loop, rx, init_tx, cancel_rx));
         let mut client_loop_guard = ClientLoopGuard {
@@ -442,8 +678,8 @@ impl AcpProvider {
             goose_mode: goose_mode_shared,
             mode_mapping,
             session: Mutex::new(session),
-            pending_confirmations: Arc::new(TokioMutex::new(HashMap::new())),
-            pending_tool_updates,
+            pending_confirmations,
+            late_turns,
             handoff_context_sent: Arc::new(AtomicBool::new(false)),
             context_size,
             model_config_option_id,
@@ -632,6 +868,25 @@ impl AcpProvider {
             .is_some_and(|opts| opts.iter().any(|o| o.category.as_ref() == Some(&category)))
     }
 
+    /// Everything the agent sent before this point belongs to the late run, so it is
+    /// closed before a new prompt, and late permission requests still waiting for an
+    /// answer are cancelled.
+    async fn end_late_run(&self) {
+        let unanswered = self.late_turns.end_run();
+        if unanswered.is_empty() {
+            return;
+        }
+        let mut pending = self.pending_confirmations.lock().await;
+        for request_id in unanswered {
+            if let Some(tx) = pending.remove(&request_id) {
+                let _ = tx.send(PermissionConfirmation {
+                    principal_type: PrincipalType::Tool,
+                    permission: Permission::Cancel,
+                });
+            }
+        }
+    }
+
     fn claim_handoff_context(&self, messages: &[Message]) -> HandoffContextClaim {
         let first_prompt = !self.handoff_context_sent.swap(true, Ordering::AcqRel);
         HandoffContextClaim {
@@ -777,6 +1032,10 @@ impl Provider for AcpProvider {
         Some(self.effort.updates.subscribe())
     }
 
+    fn take_agent_initiated_events(&self) -> Option<mpsc::UnboundedReceiver<AgentInitiatedEvent>> {
+        self.late_turns.subscribe()
+    }
+
     async fn set_thinking_effort(
         &self,
         session_id: &str,
@@ -887,11 +1146,7 @@ impl Provider for AcpProvider {
             ),
             None => (current_prompt_blocks, None),
         };
-        // Drop any tool-call buffer state left over from a prior prompt
-        // (e.g. cancelled or interrupted before its terminal status arrived).
-        if let Ok(mut buffer) = self.pending_tool_updates.lock() {
-            buffer.clear();
-        }
+        self.end_late_run().await;
         let mut rx = match self.prompt(session_id.clone(), prompt_blocks).await {
             Ok(rx) => rx,
             Err(e) => match bare_retry_blocks.take() {
@@ -928,94 +1183,24 @@ impl Provider for AcpProvider {
 
         let model_name = model_config.model_name.clone();
 
+        let mut converter = self.late_turns.prompt_converter();
+
         Ok(Box::pin(try_stream! {
             let mut bare_retry = bare_retry;
             let mut updates_seen = 0usize;
-            let mut rejected_tool_calls: HashSet<String> = HashSet::new();
-            // Stable id+timestamp per contiguous run so Desktop coalesces chunks into one bubble.
-            let mut text_run: Option<(String, i64)> = None;
-            let mut thought_run: Option<(String, i64)> = None;
 
             while let Some(update) = rx.recv().await {
                 updates_seen += 1;
                 match update {
-                    AcpUpdate::Text(text) => {
-                        let (id, ts) = text_run
-                            .get_or_insert_with(fresh_text_run)
-                            .clone();
-                        let message = acp_text_update_message(text, id, ts);
-                        yield (Some(message), None);
-                    }
-                    AcpUpdate::Thought(text) => {
-                        let (id, ts) = thought_run
-                            .get_or_insert_with(fresh_text_run)
-                            .clone();
-                        let message = Message::new(Role::Assistant, ts, vec![])
-                            .with_thinking(text, "")
-                            .with_visibility(true, false)
-                            .with_id(id);
-                        yield (Some(message), None);
-                    }
-                    AcpUpdate::ToolCallStart { id, name, kind, raw_input } => {
-                        text_run = None;
-                        thought_run = None;
-                        let mut params = CallToolRequestParams::new(name);
-                        if let Some(serde_json::Value::Object(map)) = raw_input {
-                            params = params.with_arguments(map);
-                        }
-                        // external_dispatch tells the agent loop not to redispatch this
-                        // call. goose.acp.kind preserves ACP's stable categorization for
-                        // downstream consumers (metrics, observability, icon selection)
-                        // independent of the display title we put in `name`.
-                        let tool_meta = Some(serde_json::json!({
-                            TOOL_META_EXTERNAL_DISPATCH_KEY: true,
-                            "goose.acp.kind": kind,
-                        }));
-                        let message = Message::assistant().with_tool_request_with_metadata(
-                            id,
-                            Ok(params),
-                            None,
-                            tool_meta,
-                        );
-                        yield (Some(message), None);
-                    }
-                    AcpUpdate::ToolCallComplete {
-                        id,
-                        raw_output,
-                        content,
-                        is_error,
-                    } => {
-                        text_run = None;
-                        thought_run = None;
-                        if rejected_tool_calls.remove(&id) {
-                            let denial = vec![RmcpContent::text("Tool call was denied.")];
-                            let result = CallToolResult::error(denial);
-                            let message = Message::user().with_tool_response(id, Ok(result));
-                            yield (Some(message), None);
-                        } else {
-                            let result_content =
-                                acp_tool_call_content_to_rmcp(content, raw_output);
-                            let result = if is_error {
-                                CallToolResult::error(result_content)
-                            } else {
-                                CallToolResult::success(result_content)
-                            };
-                            let message = Message::user().with_tool_response(id, Ok(result));
-                            yield (Some(message), None);
-                        }
-                    }
                     AcpUpdate::PermissionRequest { request, response_tx } => {
-                        text_run = None;
-                        thought_run = None;
+                        converter.end_runs();
+                        let request_id = request.tool_call.tool_call_id.0.to_string();
                         if let Some(decision) = permission_decision_from_mode(goose_mode) {
-                            if decision.should_record_rejection() {
-                                rejected_tool_calls.insert(request.tool_call.tool_call_id.0.to_string());
-                            }
+                            converter.record_decision(&request_id, decision);
                             let _ = response_tx.send(map_permission_response(&request, decision));
                             continue;
                         }
 
-                        let request_id = request.tool_call.tool_call_id.0.to_string();
                         let (tx, rx) = oneshot::channel();
 
                         pending_confirmations
@@ -1035,9 +1220,7 @@ impl Provider for AcpProvider {
                         pending_confirmations.lock().await.remove(&request_id);
 
                         let decision = PermissionDecision::from(confirmation.permission);
-                        if decision.should_record_rejection() {
-                            rejected_tool_calls.insert(request.tool_call.tool_call_id.0.to_string());
-                        }
+                        converter.record_decision(&request_id, decision);
                         let _ = response_tx.send(map_permission_response(&request, decision));
                     }
                     AcpUpdate::Complete(reason, usage) => {
@@ -1093,6 +1276,11 @@ impl Provider for AcpProvider {
                         handoff_claim_guard.rollback();
                         Err(error)?;
                     }
+                    content => {
+                        if let Some(message) = converter.content_message(content) {
+                            yield (Some(message), None);
+                        }
+                    }
                 }
             }
         }))
@@ -1121,29 +1309,13 @@ struct AcpClientLoop {
     config: AcpProviderConfig,
     goose_mode: Arc<Mutex<GooseMode>>,
     prompt_response_tx: Arc<Mutex<Option<mpsc::UnboundedSender<AcpUpdate>>>>,
-    pending_tool_updates: Arc<Mutex<HashMap<String, AccumulatedToolCall>>>,
+    pending_confirmations: PendingConfirmations,
+    late_turns: LateTurns,
     context_size: Arc<AtomicU64>,
     effort: AcpEffortState,
 }
 
 impl AcpClientLoop {
-    fn new(
-        config: AcpProviderConfig,
-        goose_mode: Arc<Mutex<GooseMode>>,
-        pending_tool_updates: Arc<Mutex<HashMap<String, AccumulatedToolCall>>>,
-        context_size: Arc<AtomicU64>,
-        effort: AcpEffortState,
-    ) -> Self {
-        Self {
-            config,
-            goose_mode,
-            prompt_response_tx: Arc::new(Mutex::new(None)),
-            pending_tool_updates,
-            context_size,
-            effort,
-        }
-    }
-
     async fn spawn(
         self,
         mut rx: mpsc::Receiver<ClientRequest>,
@@ -1193,10 +1365,12 @@ impl AcpClientLoop {
             config,
             goose_mode,
             prompt_response_tx,
-            pending_tool_updates,
+            pending_confirmations,
+            late_turns,
             context_size,
             effort,
         } = self;
+        let tool_calls = Arc::new(Mutex::new(ToolCallBuffer::default()));
         let notification_callback = config.notification_callback.clone();
         let reverse_modes = reverse_mode_mapping(&config.mode_mapping);
         let session_state = AcpSessionState::new(effort);
@@ -1208,7 +1382,8 @@ impl AcpClientLoop {
                     let prompt_response_tx = prompt_response_tx.clone();
                     let reverse_modes = reverse_modes.clone();
                     let goose_mode = goose_mode.clone();
-                    let pending_tool_updates = pending_tool_updates.clone();
+                    let tool_calls = tool_calls.clone();
+                    let late_turns = late_turns.clone();
                     let context_size = context_size.clone();
                     let session_state = session_state.clone();
                     async move |notification: SessionNotification, _cx| {
@@ -1259,122 +1434,13 @@ impl AcpClientLoop {
                             }
                             _ => {}
                         }
-                        if let Some(tx) = prompt_response_tx
-                            .lock()
-                            .ok()
-                            .as_ref()
-                            .and_then(|g| g.as_ref())
-                        {
-                            match notification.update {
-                                SessionUpdate::AgentMessageChunk(ContentChunk {
-                                    content: ContentBlock::Text(text),
-                                    ..
-                                }) => {
-                                    let _ = tx.send(AcpUpdate::Text(text));
+                        let prompt_tx = prompt_response_tx.lock().unwrap().clone();
+                        for update in content_updates(notification.update, &tool_calls) {
+                            match &prompt_tx {
+                                Some(tx) => {
+                                    let _ = tx.send(update);
                                 }
-                                SessionUpdate::AgentThoughtChunk(ContentChunk {
-                                    content: ContentBlock::Text(TextContent { text, .. }),
-                                    ..
-                                }) => {
-                                    let _ = tx.send(AcpUpdate::Thought(text));
-                                }
-                                SessionUpdate::ToolCall(tool_call) => {
-                                    let id = tool_call.tool_call_id.0.to_string();
-                                    let initial_status = tool_call.status;
-                                    let synchronous_terminal = matches!(
-                                        initial_status,
-                                        ToolCallStatus::Completed | ToolCallStatus::Failed
-                                    );
-                                    // Seed the buffer; drain immediately if the call is
-                                    // already terminal (synchronous tool, no follow-up).
-                                    let synchronous_accumulated =
-                                        if let Ok(mut buffer) = pending_tool_updates.lock() {
-                                            let entry = buffer.entry(id.clone()).or_default();
-                                            if let Some(raw_output) = tool_call.raw_output.clone() {
-                                                entry.raw_output = Some(raw_output);
-                                            }
-                                            entry.content.extend(tool_call.content.clone());
-                                            if synchronous_terminal {
-                                                buffer.remove(&id)
-                                            } else {
-                                                None
-                                            }
-                                        } else {
-                                            None
-                                        };
-                                    // ACP carries no canonical tool name to clients — only
-                                    // `title` (display) and `kind` (category). We pass `title`
-                                    // for renderer affordance, surface `kind` separately via
-                                    // tool_meta for stable categorization, and the
-                                    // goose.external_dispatch marker keeps `name` off the
-                                    // agent loop's routing/auth paths.
-                                    let _ = tx.send(AcpUpdate::ToolCallStart {
-                                        id: id.clone(),
-                                        name: tool_call.title.clone(),
-                                        kind: tool_call.kind,
-                                        raw_input: tool_call.raw_input.clone(),
-                                    });
-                                    if let Some(accumulated) = synchronous_accumulated {
-                                        let content = if accumulated.content.is_empty() {
-                                            None
-                                        } else {
-                                            Some(accumulated.content)
-                                        };
-                                        let _ = tx.send(AcpUpdate::ToolCallComplete {
-                                            id,
-                                            raw_output: accumulated.raw_output,
-                                            content,
-                                            is_error: matches!(
-                                                initial_status,
-                                                ToolCallStatus::Failed
-                                            ),
-                                        });
-                                    }
-                                }
-                                SessionUpdate::ToolCallUpdate(update) => {
-                                    let id = update.tool_call_id.0.to_string();
-                                    // Merge patch-like fields; only emit on terminal status.
-                                    let terminal_status = update.fields.status.filter(|s| {
-                                        matches!(
-                                            s,
-                                            ToolCallStatus::Completed | ToolCallStatus::Failed
-                                        )
-                                    });
-                                    let accumulated = if let Ok(mut buffer) =
-                                        pending_tool_updates.lock()
-                                    {
-                                        let entry = buffer.entry(id.clone()).or_default();
-                                        if let Some(raw_output) = update.fields.raw_output.clone() {
-                                            entry.raw_output = Some(raw_output);
-                                        }
-                                        if let Some(content) = update.fields.content.clone() {
-                                            entry.content.extend(content);
-                                        }
-                                        if terminal_status.is_some() {
-                                            buffer.remove(&id)
-                                        } else {
-                                            None
-                                        }
-                                    } else {
-                                        None
-                                    };
-                                    if let (Some(accumulated), Some(status)) =
-                                        (accumulated, terminal_status)
-                                    {
-                                        let content = if accumulated.content.is_empty() {
-                                            None
-                                        } else {
-                                            Some(accumulated.content)
-                                        };
-                                        let _ = tx.send(AcpUpdate::ToolCallComplete {
-                                            id,
-                                            raw_output: accumulated.raw_output,
-                                            content,
-                                            is_error: matches!(status, ToolCallStatus::Failed),
-                                        });
-                                    }
-                                }
-                                _ => {}
+                                None => late_turns.emit(update),
                             }
                         }
                         Ok(())
@@ -1385,21 +1451,28 @@ impl AcpClientLoop {
             .on_receive_request(
                 {
                     let prompt_response_tx = prompt_response_tx.clone();
-                    async move |request: RequestPermissionRequest, responder, _connection_cx| {
-                        let (response_tx, response_rx) = oneshot::channel();
-
-                        let handler = prompt_response_tx
-                            .lock()
-                            .ok()
-                            .as_ref()
-                            .and_then(|g| g.as_ref().cloned());
-                        let tx =
-                            handler.ok_or_else(agent_client_protocol::Error::internal_error)?;
+                    let goose_mode = goose_mode.clone();
+                    let late_turns = late_turns.clone();
+                    async move |request: RequestPermissionRequest, responder, connection_cx| {
+                        let handler = prompt_response_tx.lock().unwrap().clone();
+                        let Some(tx) = handler else {
+                            let goose_mode = *goose_mode.lock().unwrap();
+                            return answer_late_permission(
+                                request,
+                                responder,
+                                connection_cx,
+                                goose_mode,
+                                late_turns.clone(),
+                                pending_confirmations.clone(),
+                            )
+                            .await;
+                        };
 
                         if tx.is_closed() {
                             return Err(agent_client_protocol::Error::internal_error());
                         }
 
+                        let (response_tx, response_rx) = oneshot::channel();
                         tx.send(AcpUpdate::PermissionRequest {
                             request: Box::new(request),
                             response_tx,
@@ -1430,6 +1503,120 @@ impl AcpClientLoop {
 
         Ok(())
     }
+}
+
+/// The content updates goose shows for one session notification. Tool call output
+/// is buffered until the call reaches a terminal status, then emitted whole.
+fn content_updates(update: SessionUpdate, tool_calls: &Mutex<ToolCallBuffer>) -> Vec<AcpUpdate> {
+    match update {
+        SessionUpdate::AgentMessageChunk(ContentChunk {
+            content: ContentBlock::Text(text),
+            ..
+        }) => vec![AcpUpdate::Text(text)],
+        SessionUpdate::AgentThoughtChunk(ContentChunk {
+            content: ContentBlock::Text(TextContent { text, .. }),
+            ..
+        }) => vec![AcpUpdate::Thought(text)],
+        SessionUpdate::ToolCall(tool_call) => {
+            let id = tool_call.tool_call_id.0.to_string();
+            let status = terminal_status(Some(tool_call.status));
+            // A call reported as already terminal is a synchronous tool with no follow-up.
+            let completed = {
+                let mut buffer = tool_calls.lock().unwrap();
+                buffer.accumulate(&id, tool_call.raw_output, tool_call.content);
+                status.and_then(|_| buffer.take(&id))
+            };
+            // ACP carries no canonical tool name to clients — only `title` (display) and
+            // `kind` (category). We pass `title` for renderer affordance, surface `kind`
+            // separately via tool_meta for stable categorization, and the
+            // goose.external_dispatch marker keeps `name` off the agent loop's
+            // routing/auth paths.
+            let mut updates = vec![AcpUpdate::ToolCallStart {
+                id: id.clone(),
+                name: tool_call.title,
+                kind: tool_call.kind,
+                raw_input: tool_call.raw_input,
+            }];
+            if let (Some(call), Some(status)) = (completed, status) {
+                updates.push(tool_call_completion(id, call, status));
+            }
+            updates
+        }
+        SessionUpdate::ToolCallUpdate(update) => {
+            let id = update.tool_call_id.0.to_string();
+            let status = terminal_status(update.fields.status);
+            let completed = {
+                let mut buffer = tool_calls.lock().unwrap();
+                buffer.accumulate(
+                    &id,
+                    update.fields.raw_output,
+                    update.fields.content.unwrap_or_default(),
+                );
+                status.and_then(|_| buffer.take(&id))
+            };
+            match (completed, status) {
+                (Some(call), Some(status)) => vec![tool_call_completion(id, call, status)],
+                _ => Vec::new(),
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn terminal_status(status: Option<ToolCallStatus>) -> Option<ToolCallStatus> {
+    status.filter(|s| matches!(s, ToolCallStatus::Completed | ToolCallStatus::Failed))
+}
+
+fn tool_call_completion(
+    id: String,
+    call: AccumulatedToolCall,
+    status: ToolCallStatus,
+) -> AcpUpdate {
+    AcpUpdate::ToolCallComplete {
+        id,
+        raw_output: call.raw_output,
+        content: (!call.content.is_empty()).then_some(call.content),
+        is_error: matches!(status, ToolCallStatus::Failed),
+    }
+}
+
+/// Answers a permission request that arrived with no prompt in flight. The goose mode
+/// decides when it can; otherwise whoever listens for late turns is asked, and nobody
+/// listening means a rejection. The wait happens in a spawned task so an unanswered
+/// request does not hold back the agent's other updates.
+async fn answer_late_permission(
+    request: RequestPermissionRequest,
+    responder: agent_client_protocol::Responder<RequestPermissionResponse>,
+    cx: ConnectionTo<Agent>,
+    goose_mode: GooseMode,
+    late_turns: LateTurns,
+    pending_confirmations: PendingConfirmations,
+) -> Result<(), agent_client_protocol::Error> {
+    let tool_call_id = request.tool_call.tool_call_id.0.to_string();
+    let immediate = permission_decision_from_mode(goose_mode)
+        .or_else(|| (!late_turns.is_observed()).then_some(PermissionDecision::RejectOnce));
+    if let Some(decision) = immediate {
+        late_turns.record_decision(&tool_call_id, decision);
+        return responder.respond(map_permission_response(&request, decision));
+    }
+
+    let (confirmation_tx, confirmation_rx) = oneshot::channel();
+    pending_confirmations
+        .lock()
+        .await
+        .insert(tool_call_id.clone(), confirmation_tx);
+    late_turns.await_permission(&tool_call_id, build_action_required_message(&request));
+
+    cx.spawn(async move {
+        let permission = confirmation_rx
+            .await
+            .map_or(Permission::Cancel, |confirmation| confirmation.permission);
+        pending_confirmations.lock().await.remove(&tool_call_id);
+        let decision = PermissionDecision::from(permission);
+        late_turns.record_decision(&tool_call_id, decision);
+        let _ = responder.respond(map_permission_response(&request, decision));
+        Ok(())
+    })
 }
 
 /// Forwards an ACP child's stderr to tracing line by line.
@@ -2496,6 +2683,31 @@ mod tests {
         assert_eq!(acp_error_code(&error), Some(ErrorCode::InternalError));
     }
 
+    #[test]
+    fn tool_call_buffer_forgets_the_oldest_call_past_its_cap() {
+        let mut buffer = ToolCallBuffer::default();
+        for i in 0..=TOOL_CALL_BUFFER_CAP {
+            buffer.accumulate(&format!("call-{i}"), None, Vec::new());
+        }
+        assert!(buffer.take("call-0").is_none());
+        assert!(buffer.take("call-1").is_some());
+        assert!(buffer
+            .take(&format!("call-{TOOL_CALL_BUFFER_CAP}"))
+            .is_some());
+    }
+
+    #[test]
+    fn tool_call_buffer_keeps_updating_a_call_without_growing() {
+        let mut buffer = ToolCallBuffer::default();
+        buffer.accumulate("call", None, Vec::new());
+        for i in 0..TOOL_CALL_BUFFER_CAP {
+            buffer.accumulate(&format!("other-{i}"), None, Vec::new());
+            buffer.take(&format!("other-{i}"));
+            buffer.accumulate("call", None, Vec::new());
+        }
+        assert!(buffer.take("call").is_some());
+    }
+
     #[tokio::test]
     async fn prompt_error_update_preserves_auth_required_code() {
         let (tx, mut rx) = mpsc::channel(1);
@@ -2543,7 +2755,7 @@ mod tests {
                     response: NewSessionResponse::new("test-session"),
                 }),
                 pending_confirmations: Arc::new(TokioMutex::new(HashMap::new())),
-                pending_tool_updates: Arc::new(Mutex::new(HashMap::new())),
+                late_turns: LateTurns::default(),
                 handoff_context_sent: Arc::new(AtomicBool::new(false)),
                 context_size: Arc::new(AtomicU64::new(0)),
                 model_config_option_id: None,
